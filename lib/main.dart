@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:ui';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, debugPrint, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:timezone/data/latest.dart' as tz_data;
+import 'package:timezone/timezone.dart' as tz;
 
 
 const String _supabaseUrl = 'https://pnczxyjpydrdochlzclt.supabase.co';
@@ -21,10 +25,12 @@ const String allowedEmailDomain = 'inspiritvision.com';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Supabase.initialize(url: _supabaseUrl, anonKey: _supabaseAnonKey);
+  await StreakNotificationService.initialize();
   runApp(const CryptogramApp());
 }
 
 final supabase = Supabase.instance.client;
+
 
 // ─── Google Sign-In (google_sign_in 6.x API) ─────────────────────────────────
 // serverClientId is not supported on web, so the mobile instance is only
@@ -842,6 +848,91 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  // ─── Forgot password (database emails the password details) ─────────────────
+
+  Future<void> _showForgotPassword() async {
+    final ctrl = TextEditingController(text: _emailCtrl.text.trim());
+    String? message;
+    bool sending = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: Text('Forgot password',
+              style: AppText.sans(size: 18, weight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Enter your company email and we\'ll email you the details to sign back in.',
+                style: AppText.sans(size: 12, color: AppColors.muted),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                keyboardType: TextInputType.emailAddress,
+                style: AppText.sans(size: 13),
+                decoration:
+                const InputDecoration(hintText: 'you@inspiritvision.com'),
+              ),
+              if (sending) ...[
+                const SizedBox(height: 12),
+                const LinearProgressIndicator(),
+              ],
+              if (message != null) ...[
+                const SizedBox(height: 12),
+                Text(message!,
+                    style: AppText.sans(size: 12, color: AppColors.sub)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: sending ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Close'),
+            ),
+            TextButton(
+              onPressed: sending
+                  ? null
+                  : () async {
+                final email = ctrl.text.trim();
+                if (!_emailRegex.hasMatch(email)) {
+                  setDialogState(() =>
+                  message = 'Please enter your company email address.');
+                  return;
+                }
+                setDialogState(() {
+                  sending = true;
+                  message = null;
+                });
+                try {
+                  await supabase.rpc('request_password_reset',
+                      params: {'p_email': email});
+                  setDialogState(() {
+                    sending = false;
+                    message =
+                    'If an account exists for this email, an email has been sent. Check your spam folder too.';
+                  });
+                } catch (e) {
+                  debugPrint('Forgot password error: $e');
+                  setDialogState(() {
+                    sending = false;
+                    message = 'Could not send the email. Please try again.';
+                  });
+                }
+              },
+              child: const Text('Send'),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+  }
+
   // ─── Google login ───────────────────────────────────────────────────────────
 
   Future<void> _handleGoogleSignIn() async {
@@ -1095,6 +1186,14 @@ class _LoginScreenState extends State<LoginScreen> {
               onPressed: () => setState(() => _obscure = !_obscure),
             ),
           ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: _loading ? null : _showForgotPassword,
+              child: Text('Forgot password?',
+                  style: AppText.sans(size: 12, color: AppColors.primary)),
+            ),
+          ),
           if (_error.isNotEmpty) ...[
             const SizedBox(height: 14),
             Container(
@@ -1250,6 +1349,9 @@ class _GameScreenState extends State<GameScreen> {
   int _puzzleTimeElapsed = 0;
 
   int? _currentStreak;
+  bool _streakSaverEnabled = false;
+  String? _lastSolvedDateIso;
+  bool _enablingStreakSaverFromPrompt = false;
   Timer? _timer;
   bool _sessionComplete = false;
   bool _initializing = true;
@@ -1279,7 +1381,6 @@ class _GameScreenState extends State<GameScreen> {
     dailySentences = MockSentenceService.getDailyPuzzles().take(1).toList();
     _loadPuzzle(0);
     unawaited(_initializeSession());
-    unawaited(_fetchStreak());
   }
 
   int _elapsedSinceStart() {
@@ -1357,6 +1458,9 @@ class _GameScreenState extends State<GameScreen> {
     }
 
     if (mounted && _sessionLoadError == null) {
+      // Load the streak and Streak Saver state before gameplay resumes.
+      await _refreshStreakRecoveryState();
+      if (!mounted) return;
       _startTimer();
       // If the saved guesses already solve the puzzle but the previous finish
       // request failed, retry the normal solve/close flow on resume.
@@ -1490,7 +1594,34 @@ class _GameScreenState extends State<GameScreen> {
     }));
   }
 
-  /// Loads the current streak for this user from user_accounts.
+  String _utcDateKey(DateTime date) =>
+      '${date.year.toString().padLeft(4, '0')}-'
+          '${date.month.toString().padLeft(2, '0')}-'
+          '${date.day.toString().padLeft(2, '0')}';
+
+  String? _dateKeyFromDatabaseValue(dynamic value) {
+    if (value == null) return null;
+    final text = value.toString().trim();
+    if (text.length < 10) return null;
+    return text.substring(0, 10);
+  }
+
+  /// Show the opt-in prompt while a real, positive streak has not yet been
+  /// maintained today. The database and this screen both use UTC date keys.
+  bool get _showStreakSaverPrompt {
+    if (_currentStreak == null ||
+        _currentStreak! <= 0 ||
+        _streakSaverEnabled ||
+        _solved ||
+        _sessionComplete ||
+        _finishing ||
+        _initializing) {
+      return false;
+    }
+    return _lastSolvedDateIso != _utcDateKey(DateTime.now().toUtc());
+  }
+
+  /// Loads the current streak and each player's streak-saver preference.
   Future<void> _fetchStreak() async {
     final id = int.tryParse(widget.userId);
     if (id == null) return;
@@ -1498,14 +1629,198 @@ class _GameScreenState extends State<GameScreen> {
     try {
       final row = await supabase
           .from('user_accounts')
-          .select('streak')
+          .select('streak, total_solved, last_solved_date, streak_saver_enabled')
           .eq('user_id', id)
           .maybeSingle();
 
       if (!mounted || row == null) return;
-      setState(() => _currentStreak = row['streak'] as int? ?? 0);
+      final totalSolved = (row['total_solved'] as num?)?.toInt() ?? 0;
+      final storedStreak = (row['streak'] as num?)?.toInt() ?? 0;
+      setState(() {
+        // Defensive UI guard: never display a streak for an account that has
+        // not recorded a solved puzzle, even if legacy database data is stale.
+        _currentStreak = totalSolved <= 0 ? 0 : storedStreak;
+        _lastSolvedDateIso = _dateKeyFromDatabaseValue(row['last_solved_date']);
+        _streakSaverEnabled = row['streak_saver_enabled'] == true;
+      });
+
+      await StreakNotificationService.syncForUser(
+        supabaseClient: supabase,
+        userId: id,
+      );
     } catch (e) {
       debugPrint('Streak fetch error: $e');
+    }
+  }
+
+  Map<String, dynamic> _rpcMap(dynamic value) {
+    if (value is Map) return Map<String, dynamic>.from(value);
+    if (value is List && value.isNotEmpty && value.first is Map) {
+      return Map<String, dynamic>.from(value.first as Map);
+    }
+    throw StateError('Supabase returned an invalid streak recovery response.');
+  }
+
+  Future<void> _refreshStreakRecoveryState() async {
+    final userId = int.tryParse(widget.userId);
+    if (userId == null) return;
+
+    try {
+      final state = _rpcMap(await supabase.rpc(
+        'get_streak_recovery_state',
+        params: {'p_user_id': userId},
+      ));
+      if (!mounted) return;
+      final totalSolved = (state['total_solved'] as num?)?.toInt() ?? 0;
+      final storedStreak = (state['streak'] as num?)?.toInt() ?? 0;
+      setState(() {
+        // The server also normalizes this value, but keep a second guard at
+        // the display boundary for older functions or stale client responses.
+        _currentStreak = totalSolved <= 0 ? 0 : storedStreak;
+        _streakSaverEnabled = state['streak_saver_enabled'] == true;
+        _lastSolvedDateIso = _dateKeyFromDatabaseValue(state['last_solved_date']);
+      });
+
+      await StreakNotificationService.syncForUser(
+        supabaseClient: supabase,
+        userId: userId,
+      );
+    } catch (e) {
+      debugPrint('Streak recovery status error: $e');
+      // Do not block daily gameplay when the optional feature is unavailable.
+      await _fetchStreak();
+    }
+  }
+
+
+  Future<void> _enableStreakSaverFromPrompt() async {
+    if (_enablingStreakSaverFromPrompt) return;
+    final userId = int.tryParse(widget.userId);
+    if (userId == null) {
+      _showToast('Could not identify your account. Please sign in again.');
+      return;
+    }
+
+    setState(() => _enablingStreakSaverFromPrompt = true);
+    try {
+      final result = await supabase.rpc(
+        'set_streak_saver_enabled',
+        params: {'p_user_id': userId, 'p_enabled': true},
+      );
+      if (result != true) {
+        throw StateError('Supabase could not enable Streak Saver.');
+      }
+      if (!mounted) return;
+      setState(() => _streakSaverEnabled = true);
+      await _refreshStreakRecoveryState();
+      if (mounted) {
+        _showToast(
+          'Streak Saver enabled. If you miss one day your streak will not be removed.',
+        );
+      }
+    } catch (e) {
+      debugPrint('Could not enable Streak Saver from risk prompt: $e');
+      if (mounted) _showToast('Could not enable Streak Saver: $e');
+    } finally {
+      if (mounted) setState(() => _enablingStreakSaverFromPrompt = false);
+    }
+  }
+
+  Future<void> _showStreakSaverSettings() async {
+    final userId = int.tryParse(widget.userId);
+    if (userId == null) {
+      _showToast('Could not identify your account. Please sign in again.');
+      return;
+    }
+
+    var selectedValue = _streakSaverEnabled;
+    var saving = false;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: Text('Streak Saver',
+              style: AppText.sans(size: 18, weight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                value: selectedValue,
+                onChanged: saving
+                    ? null
+                    : (nextValue) async {
+                  setDialogState(() {
+                    saving = true;
+                    errorText = null;
+                  });
+                  try {
+                    final result = await supabase.rpc(
+                      'set_streak_saver_enabled',
+                      params: {
+                        'p_user_id': userId,
+                        'p_enabled': nextValue,
+                      },
+                    );
+                    if (result != true) {
+                      throw StateError(
+                          'Supabase could not save this preference.');
+                    }
+                    if (!mounted) return;
+                    setState(() => _streakSaverEnabled = nextValue);
+                    setDialogState(() => selectedValue = nextValue);
+                    Navigator.of(dialogContext).pop();
+                  } catch (e) {
+                    if (dialogContext.mounted) {
+                      setDialogState(() {
+                        errorText = 'Could not save setting: $e';
+                      });
+                    }
+                  } finally {
+                    if (dialogContext.mounted) {
+                      setDialogState(() => saving = false);
+                    }
+                  }
+                },
+                title: Text('Enable Streak Saver',
+                    style: AppText.sans(
+                        size: 14,
+                        weight: FontWeight.w600,
+                        color: AppColors.text)),
+                subtitle: Text(
+                  selectedValue
+                      ? 'On: if you miss one day, your streak will not be removed.'
+                      : 'Off: missing a day breaks your streak as usual. Turn this on to protect your streak if you miss one day.',
+                  style: AppText.sans(size: 12, color: AppColors.muted),
+                ),
+              ),
+              if (saving) ...[
+                const SizedBox(height: 8),
+                const LinearProgressIndicator(),
+              ],
+              if (errorText != null) ...[
+                const SizedBox(height: 8),
+                Text(errorText!,
+                    style: AppText.sans(size: 12, color: AppColors.red)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (mounted) {
+      await _refreshStreakRecoveryState();
     }
   }
 
@@ -1803,7 +2118,22 @@ class _GameScreenState extends State<GameScreen> {
       ),
     );
   }
+  void _confirmSubmit() {
+    if (_sessionComplete || _finishing || _initializing) return;
 
+    if (_solved) {
+      _submitSessionResults();
+      return;
+    }
+
+    // Submit is only allowed after skipping. Otherwise tell the player what to do.
+    if (!_currentPuzzleSkipped) {
+      _showToast('Keep solving the puzzle, or skip it and then submit.');
+      return;
+    }
+
+    _submitSessionResults();
+  }
   void _skipPuzzle() {
     if (_solved || _sessionComplete || _finishing) return;
 
@@ -2014,6 +2344,7 @@ class _GameScreenState extends State<GameScreen> {
                 onHowTo: () => _showToast(
                     'Tap a cipher letter, then type or tap your guess.'),
                 onSignOut: _signOut,
+                onStreakSaver: _showStreakSaverSettings,
               ),
             ],
           ),
@@ -2096,6 +2427,11 @@ class _GameScreenState extends State<GameScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
               child: Column(
                 children: [
+                  _buildStreakSaverHint(),
+                  if (_showStreakSaverPrompt) ...[
+                    _buildStreakSaverRiskPrompt(),
+                    const SizedBox(height: 18),
+                  ],
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -2158,6 +2494,90 @@ class _GameScreenState extends State<GameScreen> {
     );
   }
 
+  Widget _buildStreakSaverRiskPrompt() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.amber.withValues(alpha: 0.65)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.local_fire_department_outlined,
+                  color: AppColors.amber, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Protect your ${_currentStreak ?? 0}-day streak',
+                  style: AppText.sans(
+                    size: 14,
+                    weight: FontWeight.w700,
+                    color: AppColors.text,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Text(
+            'Your streak is at risk because you have not solved today’s puzzle yet. Enable Streak Saver now so one missed day will not remove your streak.',
+            style: AppText.sans(size: 12, color: AppColors.muted),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _enablingStreakSaverFromPrompt
+                  ? null
+                  : () => unawaited(_enableStreakSaverFromPrompt()),
+              icon: _enablingStreakSaverFromPrompt
+                  ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+                  : const Icon(Icons.shield_outlined),
+              label: Text(_enablingStreakSaverFromPrompt
+                  ? 'Enabling…'
+                  : 'Enable Streak Saver'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.amber,
+                foregroundColor: AppColors.bg,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+  Widget _buildStreakSaverHint() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.local_fire_department_outlined,
+              color: AppColors.amber, size: 16),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              'Streak Saver: open the menu at the top right and tap Streak Saver Settings to protect your streak if you miss a day.',
+              textAlign: TextAlign.center,
+              style: AppText.sans(size: 12, color: AppColors.amber),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
   Widget _buildWord(String word) => Row(
     mainAxisSize: MainAxisSize.min,
     children: word.split('').map(_buildCell).toList(),
@@ -2549,7 +2969,7 @@ class _GameScreenState extends State<GameScreen> {
             icon: Icons.check_circle_outline_rounded,
             color: AppColors.green,
             disabled: _finishing || _sessionComplete || _initializing,
-            onTap: () => _submitSessionResults(),
+            onTap: _confirmSubmit,
           ),
         ],
       ),
@@ -2800,6 +3220,7 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
                   final skippedCount =
                       (entry['puzzles_skipped'] as int?) ?? 0;
                   final skipped = skippedCount > 0;
+                  final streak = (entry['streak'] as num?)?.toInt() ?? 0;
 
                   final Color rankColor;
                   if (rank == 1) {
@@ -2875,9 +3296,7 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
                         ),
                         Expanded(
                           child: Text(
-                            (entry['streak'] ?? 1) == 1
-                                ? '🔥1'
-                                : '🔥${entry['streak']}',
+                            streak == 1 ? '🔥1' : '🔥$streak',
                             textAlign: TextAlign.center,
                             style: AppText.sans(
                                 size: 14, color: rowColor),
@@ -2969,12 +3388,13 @@ class _TimerBadge extends StatelessWidget {
 
 class _MenuButton extends StatelessWidget {
   final String fullName, username;
-  final VoidCallback onHowTo, onSignOut;
+  final VoidCallback onHowTo, onSignOut, onStreakSaver;
   const _MenuButton(
       {required this.fullName,
         required this.username,
         required this.onHowTo,
-        required this.onSignOut});
+        required this.onSignOut,
+        required this.onStreakSaver});
 
   @override
   Widget build(BuildContext context) {
@@ -2984,6 +3404,8 @@ class _MenuButton extends StatelessWidget {
           onHowTo();
         } else if (v == 'out') {
           onSignOut();
+        } else if (v == 'streak') {
+          onStreakSaver();
         }
       },
       color: AppColors.surface,
@@ -3009,6 +3431,15 @@ class _MenuButton extends StatelessWidget {
                 width: 20, child: Text('?', style: TextStyle(fontSize: 14))),
             const SizedBox(width: 10),
             Text('How to Play',
+                style: AppText.sans(size: 13, color: AppColors.text)),
+          ]),
+        ),
+        PopupMenuItem(
+          value: 'streak',
+          child: Row(children: [
+            const SizedBox(width: 20, child: Icon(Icons.local_fire_department_rounded, size: 16)),
+            const SizedBox(width: 10),
+            Text('Streak Saver Settings',
                 style: AppText.sans(size: 13, color: AppColors.text)),
           ]),
         ),
@@ -3078,4 +3509,285 @@ class _PillButton extends StatelessWidget {
       ),
     );
   }
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// LOCAL STREAK NOTIFICATIONS (no Firebase)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Schedules one local reminder on the date a positive daily streak is at risk.
+///
+/// No Firebase or remote push service is used. The OS stores and displays the
+/// scheduled notification after the app has scheduled it.
+class StreakNotificationService {
+  StreakNotificationService._();
+
+  static final FlutterLocalNotificationsPlugin _plugin =
+  FlutterLocalNotificationsPlugin();
+
+  static bool _initialized = false;
+  static bool _openedFromStreakReminder = false;
+
+  static const int _notificationIdModulus = 2000000000;
+  static const int _reminderHour = 18; // 6:00 pm in the device's local time.
+
+  /// True when the current app launch was caused by a streak reminder tap.
+  /// The OS has already opened/resumed the app; this is exposed for any
+  /// optional in-app handling in the future.
+  static bool get openedFromStreakReminder => _openedFromStreakReminder;
+
+  static bool get _isSupportedPlatform {
+    if (kIsWeb) return false;
+    return defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+  }
+
+  static Future<void> initialize() async {
+    if (!_isSupportedPlatform || _initialized) return;
+
+    try {
+      // tz.UTC is used for the plugin's scheduled instant. The target instant
+      // is first calculated from the device's local clock below.
+      tz_data.initializeTimeZones();
+
+      const settings = InitializationSettings(
+        android: AndroidInitializationSettings('ic_launcher'),
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+        ),
+      );
+
+      await _plugin.initialize(
+        settings,
+        onDidReceiveNotificationResponse: _handleNotificationTap,
+      );
+
+      final launchDetails = await _plugin.getNotificationAppLaunchDetails();
+      final launchPayload = launchDetails?.notificationResponse?.payload;
+      _openedFromStreakReminder =
+          launchDetails?.didNotificationLaunchApp == true &&
+              (launchPayload?.startsWith('streak-risk:') ?? false);
+
+      _initialized = true;
+    } catch (error) {
+      debugPrint('Streak notification initialization failed: $error');
+    }
+  }
+
+  static void _handleNotificationTap(NotificationResponse response) {
+    if (response.payload?.startsWith('streak-risk:') ?? false) {
+      _openedFromStreakReminder = true;
+    }
+    // Tapping a local notification automatically opens/resumes the app.
+    // Existing app flow then shows GameScreen if the player is signed in, or
+    // LoginScreen if they need to sign in again.
+  }
+
+  /// Reconciles the device's one pending reminder with the current database
+  /// streak. Call after loading streak state and after a puzzle is completed.
+  static Future<void> syncForUser({
+    required SupabaseClient supabaseClient,
+    required int userId,
+  }) async {
+    if (!_isSupportedPlatform) return;
+    if (!_initialized) await initialize();
+    if (!_initialized) return;
+
+    final notificationId = _notificationIdFor(userId);
+
+    try {
+      final row = await supabaseClient
+          .from('user_accounts')
+          .select(
+        'created_at, total_solved, streak, last_solved_date, '
+            'streak_notification_scheduled_for',
+      )
+          .eq('user_id', userId)
+          .maybeSingle();
+
+      if (row == null) {
+        await _plugin.cancel(notificationId);
+        return;
+      }
+
+      final streak = (row['streak'] as num?)?.toInt() ?? 0;
+      final totalSolved = (row['total_solved'] as num?)?.toInt() ?? 0;
+      final lastSolvedDate = _parseDateOnly(row['last_solved_date']);
+      final createdAt = DateTime.tryParse(row['created_at']?.toString() ?? '');
+
+      if (streak <= 0 ||
+          totalSolved <= 0 ||
+          lastSolvedDate == null ||
+          createdAt == null) {
+        await _plugin.cancel(notificationId);
+        return;
+      }
+
+      final todayUtc = _dateOnly(DateTime.now().toUtc());
+      final riskDate = lastSolvedDate.add(const Duration(days: 1));
+      final tomorrowUtc = todayUtc.add(const Duration(days: 1));
+      final createdDateUtc = _dateOnly(createdAt.toUtc());
+
+      // Only a streak which is at risk today or tomorrow is eligible. Older
+      // missed dates have already passed and must not trigger a late reminder.
+      if (riskDate.isBefore(todayUtc) || riskDate.isAfter(tomorrowUtc)) {
+        await _plugin.cancel(notificationId);
+        return;
+      }
+
+      // A new account must not receive a reminder on the same UTC date on
+      // which it was created. A first successful solve can schedule tomorrow.
+      if (!createdDateUtc.isBefore(riskDate)) {
+        await _plugin.cancel(notificationId);
+        return;
+      }
+
+      final alreadyScheduledFor =
+      _parseDateOnly(row['streak_notification_scheduled_for']);
+      if (alreadyScheduledFor != null &&
+          _sameDate(alreadyScheduledFor, riskDate)) {
+        return;
+      }
+
+      final permissionGranted = await _requestNotificationPermission();
+      if (!permissionGranted) {
+        debugPrint('Streak reminder permission was not granted.');
+        return;
+      }
+
+      // 6:00 pm local time. If the player only opens the app after that time
+      // on the risk date, send the single reminder shortly after they open it.
+      final nowLocal = DateTime.now();
+      // Convert the start of the UTC risk date to the device's local date.
+      // This keeps the reminder within the same UTC streak-risk day even in
+      // time zones where the local calendar date differs from the UTC date.
+      final localRiskDate = DateTime.utc(
+        riskDate.year,
+        riskDate.month,
+        riskDate.day,
+      ).toLocal();
+      var targetLocal = DateTime(
+        localRiskDate.year,
+        localRiskDate.month,
+        localRiskDate.day,
+        _reminderHour,
+      );
+      if (!targetLocal.isAfter(nowLocal)) {
+        targetLocal = nowLocal.add(const Duration(minutes: 1));
+      }
+
+      final targetInUtc = tz.TZDateTime.from(targetLocal.toUtc(), tz.UTC);
+      await _plugin.cancel(notificationId);
+      await _plugin.zonedSchedule(
+        notificationId,
+        'Keep your streak alive!',
+        'Your $streak-day streak is at risk. Solve today’s cryptogram to keep it going.',
+        targetInUtc,
+        const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'streak_at_risk_channel',
+            'Streak reminders',
+            channelDescription:
+            'One reminder on the day your daily cryptogram streak is at risk.',
+            importance: Importance.high,
+            priority: Priority.high,
+          ),
+          iOS: DarwinNotificationDetails(),
+        ),
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        payload: 'streak-risk:$userId:${_dateKey(riskDate)}',
+      );
+
+      // Store the scheduled date only after the OS accepted the schedule.
+      // The SQL function rechecks eligibility to avoid recording a stale
+      // reminder if the user solved the puzzle during scheduling.
+      final marked = await supabaseClient.rpc(
+        'mark_streak_notification_scheduled',
+        params: {
+          'p_user_id': userId,
+          'p_risk_date': _dateKey(riskDate),
+        },
+      );
+
+      if (marked != true) {
+        await _plugin.cancel(notificationId);
+        debugPrint(
+          'Streak reminder cancelled because the database state changed.',
+        );
+      }
+    } catch (error) {
+      // Notification errors must never prevent the player from using the game.
+      debugPrint('Could not schedule streak reminder: $error');
+      try {
+        await _plugin.cancel(notificationId);
+      } catch (_) {
+        // Ignore cancellation errors; the game itself remains usable.
+      }
+    }
+  }
+
+  static Future<bool> _requestNotificationPermission() async {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final android = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      // On Android versions before API 33 this is a no-op; treating a null
+      // response as granted allows notifications on those older versions.
+      final granted = await android?.requestNotificationsPermission();
+      return granted ?? true;
+    }
+
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final ios = _plugin.resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin>();
+      final granted = await ios?.requestPermissions(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
+      return granted ?? false;
+    }
+
+    return false;
+  }
+
+  static int _notificationIdFor(int userId) {
+    final value = userId.abs() % _notificationIdModulus;
+    return value == 0 ? 1 : value;
+  }
+
+  static DateTime _dateOnly(DateTime date) =>
+      DateTime.utc(date.year, date.month, date.day);
+
+  static DateTime? _parseDateOnly(dynamic value) {
+    if (value == null) return null;
+    final raw = value.toString().trim();
+    if (raw.length < 10) return null;
+
+    final parts = raw.substring(0, 10).split('-');
+    if (parts.length != 3) return null;
+
+    final year = int.tryParse(parts[0]);
+    final month = int.tryParse(parts[1]);
+    final day = int.tryParse(parts[2]);
+    if (year == null || month == null || day == null) return null;
+
+    try {
+      return DateTime.utc(year, month, day);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static bool _sameDate(DateTime first, DateTime second) =>
+      first.year == second.year &&
+          first.month == second.month &&
+          first.day == second.day;
+
+  static String _dateKey(DateTime date) =>
+      '${date.year.toString().padLeft(4, '0')}-'
+          '${date.month.toString().padLeft(2, '0')}-'
+          '${date.day.toString().padLeft(2, '0')}';
 }
