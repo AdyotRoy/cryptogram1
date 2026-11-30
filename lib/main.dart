@@ -26,6 +26,7 @@ Future<void> main() async {
 
 final supabase = Supabase.instance.client;
 
+
 // ─── Google Sign-In (google_sign_in 6.x API) ─────────────────────────────────
 // serverClientId is not supported on web, so the mobile instance is only
 // created off-web. On web we use Supabase's OAuth redirect instead.
@@ -562,9 +563,10 @@ class AppText {
 }
 
 String formatTime(int seconds) {
-  final m = (seconds ~/ 60).toString().padLeft(2, '0');
+  final h = seconds ~/ 3600;
+  final m = ((seconds % 3600) ~/ 60).toString().padLeft(2, '0');
   final s = (seconds % 60).toString().padLeft(2, '0');
-  return '$m:$s';
+  return h > 0 ? '$h:$m:$s' : '$m:$s';
 }
 
 String _todayLabel() {
@@ -842,6 +844,91 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  // ─── Forgot password (database emails the password details) ─────────────────
+
+  Future<void> _showForgotPassword() async {
+    final ctrl = TextEditingController(text: _emailCtrl.text.trim());
+    String? message;
+    bool sending = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: Text('Forgot password',
+              style: AppText.sans(size: 18, weight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Enter your company email and we\'ll email you the details to sign back in.',
+                style: AppText.sans(size: 12, color: AppColors.muted),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                keyboardType: TextInputType.emailAddress,
+                style: AppText.sans(size: 13),
+                decoration:
+                const InputDecoration(hintText: 'you@inspiritvision.com'),
+              ),
+              if (sending) ...[
+                const SizedBox(height: 12),
+                const LinearProgressIndicator(),
+              ],
+              if (message != null) ...[
+                const SizedBox(height: 12),
+                Text(message!,
+                    style: AppText.sans(size: 12, color: AppColors.sub)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: sending ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Close'),
+            ),
+            TextButton(
+              onPressed: sending
+                  ? null
+                  : () async {
+                final email = ctrl.text.trim();
+                if (!_emailRegex.hasMatch(email)) {
+                  setDialogState(() =>
+                  message = 'Please enter your company email address.');
+                  return;
+                }
+                setDialogState(() {
+                  sending = true;
+                  message = null;
+                });
+                try {
+                  await supabase.rpc('request_password_reset',
+                      params: {'p_email': email});
+                  setDialogState(() {
+                    sending = false;
+                    message =
+                    'If an account exists for this email, an email has been sent. Check your spam folder too.';
+                  });
+                } catch (e) {
+                  debugPrint('Forgot password error: $e');
+                  setDialogState(() {
+                    sending = false;
+                    message = 'Could not send the email. Please try again.';
+                  });
+                }
+              },
+              child: const Text('Send'),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+  }
+
   // ─── Google login ───────────────────────────────────────────────────────────
 
   Future<void> _handleGoogleSignIn() async {
@@ -1095,6 +1182,14 @@ class _LoginScreenState extends State<LoginScreen> {
               onPressed: () => setState(() => _obscure = !_obscure),
             ),
           ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: _loading ? null : _showForgotPassword,
+              child: Text('Forgot password?',
+                  style: AppText.sans(size: 12, color: AppColors.primary)),
+            ),
+          ),
           if (_error.isNotEmpty) ...[
             const SizedBox(height: 14),
             Container(
@@ -1250,6 +1345,14 @@ class _GameScreenState extends State<GameScreen> {
   int _puzzleTimeElapsed = 0;
 
   int? _currentStreak;
+  bool _streakSaverEnabled = false;
+  String? _lastSolvedDateIso;
+  bool _enablingStreakSaverFromPrompt = false;
+
+  // Tutorial: the clock is frozen while it is open and resumes when it closes.
+  Duration _tutorialPaused = Duration.zero;
+  DateTime? _tutorialOpenedAt;
+  static const Duration _maxTutorialPause = Duration(minutes: 5);
   Timer? _timer;
   bool _sessionComplete = false;
   bool _initializing = true;
@@ -1279,13 +1382,15 @@ class _GameScreenState extends State<GameScreen> {
     dailySentences = MockSentenceService.getDailyPuzzles().take(1).toList();
     _loadPuzzle(0);
     unawaited(_initializeSession());
-    unawaited(_fetchStreak());
   }
 
   int _elapsedSinceStart() {
     final startedAt = _sessionStartedAt;
     if (startedAt == null) return _timeElapsed;
-    final seconds = DateTime.now().toUtc().difference(startedAt.toUtc()).inSeconds;
+    // While the tutorial is open, "now" is frozen at the moment it was opened.
+    final now = _tutorialOpenedAt ?? DateTime.now().toUtc();
+    final seconds =
+        (now.toUtc().difference(startedAt.toUtc()) - _tutorialPaused).inSeconds;
     return seconds < 0 ? 0 : seconds;
   }
 
@@ -1357,7 +1462,11 @@ class _GameScreenState extends State<GameScreen> {
     }
 
     if (mounted && _sessionLoadError == null) {
+      // Start the clock right away instead of waiting for the streak lookup.
       _startTimer();
+      // Load the streak and Streak Saver state.
+      await _refreshStreakRecoveryState();
+      if (!mounted) return;
       // If the saved guesses already solve the puzzle but the previous finish
       // request failed, retry the normal solve/close flow on resume.
       _checkSolved();
@@ -1409,6 +1518,10 @@ class _GameScreenState extends State<GameScreen> {
         ..addAll(_boolList(state['puzzle_was_skipped']));
 
       _puzzleTimeElapsed = (state['puzzle_time_elapsed'] as num?)?.toInt() ?? 0;
+      final pausedSeconds =
+          (state['tutorial_paused_seconds'] as num?)?.toInt() ?? 0;
+      _tutorialPaused = Duration(
+          seconds: pausedSeconds.clamp(0, _maxTutorialPause.inSeconds).toInt());
     } finally {
       _restoringState = false;
     }
@@ -1448,6 +1561,7 @@ class _GameScreenState extends State<GameScreen> {
       'hints_used_per_puzzle': _hintsUsedPerPuzzle,
       'puzzle_times': _puzzleTimes,
       'puzzle_was_skipped': _puzzleWasSkipped,
+      'tutorial_paused_seconds': _tutorialPaused.inSeconds,
       if (completionReason != null) 'completionReason': completionReason,
     };
   }
@@ -1490,7 +1604,34 @@ class _GameScreenState extends State<GameScreen> {
     }));
   }
 
-  /// Loads the current streak for this user from user_accounts.
+  String _utcDateKey(DateTime date) =>
+      '${date.year.toString().padLeft(4, '0')}-'
+          '${date.month.toString().padLeft(2, '0')}-'
+          '${date.day.toString().padLeft(2, '0')}';
+
+  String? _dateKeyFromDatabaseValue(dynamic value) {
+    if (value == null) return null;
+    final text = value.toString().trim();
+    if (text.length < 10) return null;
+    return text.substring(0, 10);
+  }
+
+  /// Show the opt-in prompt while a real, positive streak has not yet been
+  /// maintained today. The database and this screen both use UTC date keys.
+  bool get _showStreakSaverPrompt {
+    if (_currentStreak == null ||
+        _currentStreak! <= 0 ||
+        _streakSaverEnabled ||
+        _solved ||
+        _sessionComplete ||
+        _finishing ||
+        _initializing) {
+      return false;
+    }
+    return _lastSolvedDateIso != _utcDateKey(DateTime.now().toUtc());
+  }
+
+  /// Loads the current streak and each player's streak-saver preference.
   Future<void> _fetchStreak() async {
     final id = int.tryParse(widget.userId);
     if (id == null) return;
@@ -1498,14 +1639,189 @@ class _GameScreenState extends State<GameScreen> {
     try {
       final row = await supabase
           .from('user_accounts')
-          .select('streak')
+          .select('streak, total_solved, last_solved_date, streak_saver_enabled')
           .eq('user_id', id)
           .maybeSingle();
 
       if (!mounted || row == null) return;
-      setState(() => _currentStreak = row['streak'] as int? ?? 0);
+      final totalSolved = (row['total_solved'] as num?)?.toInt() ?? 0;
+      final storedStreak = (row['streak'] as num?)?.toInt() ?? 0;
+      setState(() {
+        // Defensive UI guard: never display a streak for an account that has
+        // not recorded a solved puzzle, even if legacy database data is stale.
+        _currentStreak = totalSolved <= 0 ? 0 : storedStreak;
+        _lastSolvedDateIso = _dateKeyFromDatabaseValue(row['last_solved_date']);
+        _streakSaverEnabled = row['streak_saver_enabled'] == true;
+      });
     } catch (e) {
       debugPrint('Streak fetch error: $e');
+    }
+  }
+
+  Map<String, dynamic> _rpcMap(dynamic value) {
+    if (value is Map) return Map<String, dynamic>.from(value);
+    if (value is List && value.isNotEmpty && value.first is Map) {
+      return Map<String, dynamic>.from(value.first as Map);
+    }
+    throw StateError('Supabase returned an invalid streak recovery response.');
+  }
+
+  Future<void> _refreshStreakRecoveryState() async {
+    final userId = int.tryParse(widget.userId);
+    if (userId == null) return;
+
+    try {
+      final state = _rpcMap(await supabase.rpc(
+        'get_streak_recovery_state',
+        params: {'p_user_id': userId},
+      ));
+      if (!mounted) return;
+      final totalSolved = (state['total_solved'] as num?)?.toInt() ?? 0;
+      final storedStreak = (state['streak'] as num?)?.toInt() ?? 0;
+      setState(() {
+        // The server also normalizes this value, but keep a second guard at
+        // the display boundary for older functions or stale client responses.
+        _currentStreak = totalSolved <= 0 ? 0 : storedStreak;
+        _streakSaverEnabled = state['streak_saver_enabled'] == true;
+        _lastSolvedDateIso = _dateKeyFromDatabaseValue(state['last_solved_date']);
+      });
+
+    } catch (e) {
+      debugPrint('Streak recovery status error: $e');
+      // Do not block daily gameplay when the optional feature is unavailable.
+      await _fetchStreak();
+    }
+  }
+
+
+  Future<void> _enableStreakSaverFromPrompt() async {
+    if (_enablingStreakSaverFromPrompt) return;
+    final userId = int.tryParse(widget.userId);
+    if (userId == null) {
+      _showToast('Could not identify your account. Please sign in again.');
+      return;
+    }
+
+    setState(() => _enablingStreakSaverFromPrompt = true);
+    try {
+      final result = await supabase.rpc(
+        'set_streak_saver_enabled',
+        params: {'p_user_id': userId, 'p_enabled': true},
+      );
+      if (result != true) {
+        throw StateError('Supabase could not enable Streak Saver.');
+      }
+      if (!mounted) return;
+      setState(() => _streakSaverEnabled = true);
+      await _refreshStreakRecoveryState();
+      if (mounted) {
+        _showToast(
+            'Streak Saver enabled. If you miss one day your streak will not be removed.',
+        );
+      }
+    } catch (e) {
+      debugPrint('Could not enable Streak Saver from risk prompt: $e');
+      if (mounted) _showToast('Could not enable Streak Saver: $e');
+    } finally {
+      if (mounted) setState(() => _enablingStreakSaverFromPrompt = false);
+    }
+  }
+
+  Future<void> _showStreakSaverSettings() async {
+    final userId = int.tryParse(widget.userId);
+    if (userId == null) {
+      _showToast('Could not identify your account. Please sign in again.');
+      return;
+    }
+
+    var selectedValue = _streakSaverEnabled;
+    var saving = false;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: Text('Streak Saver',
+              style: AppText.sans(size: 18, weight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                value: selectedValue,
+                onChanged: saving
+                    ? null
+                    : (nextValue) async {
+                  setDialogState(() {
+                    saving = true;
+                    errorText = null;
+                  });
+                  try {
+                    final result = await supabase.rpc(
+                      'set_streak_saver_enabled',
+                      params: {
+                        'p_user_id': userId,
+                        'p_enabled': nextValue,
+                      },
+                    );
+                    if (result != true) {
+                      throw StateError(
+                          'Supabase could not save this preference.');
+                    }
+                    if (!mounted) return;
+                    setState(() => _streakSaverEnabled = nextValue);
+                    setDialogState(() => selectedValue = nextValue);
+                    Navigator.of(dialogContext).pop();
+                  } catch (e) {
+                    if (dialogContext.mounted) {
+                      setDialogState(() {
+                        errorText = 'Could not save setting: $e';
+                      });
+                    }
+                  } finally {
+                    if (dialogContext.mounted) {
+                      setDialogState(() => saving = false);
+                    }
+                  }
+                },
+                title: Text('Enable Streak Saver',
+                    style: AppText.sans(
+                        size: 14,
+                        weight: FontWeight.w600,
+                        color: AppColors.text)),
+                subtitle: Text(
+                  selectedValue
+                      ? 'On: if you miss one day, your streak will not be removed.'
+                      : 'Off: missing a day breaks your streak as usual. Turn this on to protect your streak if you miss one day.',
+                  style: AppText.sans(size: 12, color: AppColors.muted),
+                ),
+              ),
+              if (saving) ...[
+                const SizedBox(height: 8),
+                const LinearProgressIndicator(),
+              ],
+              if (errorText != null) ...[
+                const SizedBox(height: 8),
+                Text(errorText!,
+                    style: AppText.sans(size: 12, color: AppColors.red)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (mounted) {
+      await _refreshStreakRecoveryState();
     }
   }
 
@@ -1539,6 +1855,38 @@ class _GameScreenState extends State<GameScreen> {
         .split('')
         .where((c) => RegExp(r'[A-Z]').hasMatch(c) && seen.add(c))
         .toList();
+  }
+  // ─── Tutorial (the clock stops while it is open) ──────────────────────────
+
+  Future<void> _openTutorial() async {
+    if (_tutorialOpenedAt != null ||
+        _sessionComplete ||
+        _finishing ||
+        _initializing) {
+      return;
+    }
+
+    // Freeze the clock.
+    _tutorialOpenedAt = DateTime.now().toUtc();
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(builder: (_) => const TutorialScreen()),
+    );
+
+    // Resume the clock. Time spent in the tutorial counts as paused, up to
+    // the 5 minute limit.
+    final openedAt = _tutorialOpenedAt;
+    _tutorialOpenedAt = null;
+    if (openedAt != null) {
+      final openFor = DateTime.now().toUtc().difference(openedAt);
+      final remaining = _maxTutorialPause - _tutorialPaused;
+      if (remaining > Duration.zero) {
+        _tutorialPaused += openFor < remaining ? openFor : remaining;
+      }
+    }
+    if (!mounted) return;
+    setState(_refreshElapsedTime);
+    _keyboardFocusNode.requestFocus();
+    _queuePuzzleSave();
   }
 
   // ─── Timer ────────────────────────────────────────────────────────────────
@@ -1803,7 +2151,22 @@ class _GameScreenState extends State<GameScreen> {
       ),
     );
   }
+  void _confirmSubmit() {
+    if (_sessionComplete || _finishing || _initializing) return;
 
+    if (_solved) {
+      _submitSessionResults();
+      return;
+    }
+
+    // Submit is only allowed after skipping. Otherwise tell the player what to do.
+    if (!_currentPuzzleSkipped) {
+      _showToast('Keep solving the puzzle, or skip it and then submit.');
+      return;
+    }
+
+    _submitSessionResults();
+  }
   void _skipPuzzle() {
     if (_solved || _sessionComplete || _finishing) return;
 
@@ -2008,12 +2371,15 @@ class _GameScreenState extends State<GameScreen> {
                 _StreakBadge(streak: _currentStreak!),
                 const SizedBox(width: 8),
               ],
+              _TutorialButton(onTap: _openTutorial),
+              const SizedBox(width: 8),
               _MenuButton(
                 fullName: widget.fullName,
                 username: widget.username,
                 onHowTo: () => _showToast(
                     'Tap a cipher letter, then type or tap your guess.'),
                 onSignOut: _signOut,
+                onStreakSaver: _showStreakSaverSettings,
               ),
             ],
           ),
@@ -2096,6 +2462,11 @@ class _GameScreenState extends State<GameScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
               child: Column(
                 children: [
+                  _buildStreakSaverHint(),
+                  if (_showStreakSaverPrompt) ...[
+                    _buildStreakSaverRiskPrompt(),
+                    const SizedBox(height: 18),
+                  ],
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -2158,6 +2529,90 @@ class _GameScreenState extends State<GameScreen> {
     );
   }
 
+  Widget _buildStreakSaverRiskPrompt() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.amber.withValues(alpha: 0.65)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.local_fire_department_outlined,
+                  color: AppColors.amber, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Protect your ${_currentStreak ?? 0}-day streak',
+                  style: AppText.sans(
+                    size: 14,
+                    weight: FontWeight.w700,
+                    color: AppColors.text,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Text(
+            'Your streak is at risk because you have not solved today’s puzzle yet. Enable Streak Saver now so one missed day will not remove your streak.',
+            style: AppText.sans(size: 12, color: AppColors.muted),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _enablingStreakSaverFromPrompt
+                  ? null
+                  : () => unawaited(_enableStreakSaverFromPrompt()),
+              icon: _enablingStreakSaverFromPrompt
+                  ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+                  : const Icon(Icons.shield_outlined),
+              label: Text(_enablingStreakSaverFromPrompt
+                  ? 'Enabling…'
+                  : 'Enable Streak Saver'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.amber,
+                foregroundColor: AppColors.bg,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+  Widget _buildStreakSaverHint() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.local_fire_department_outlined,
+              color: AppColors.amber, size: 16),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              'Streak Saver: open the menu at the top right and tap Streak Saver Settings to protect your streak if you miss a day.',
+              textAlign: TextAlign.center,
+              style: AppText.sans(size: 12, color: AppColors.amber),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
   Widget _buildWord(String word) => Row(
     mainAxisSize: MainAxisSize.min,
     children: word.split('').map(_buildCell).toList(),
@@ -2549,7 +3004,7 @@ class _GameScreenState extends State<GameScreen> {
             icon: Icons.check_circle_outline_rounded,
             color: AppColors.green,
             disabled: _finishing || _sessionComplete || _initializing,
-            onTap: () => _submitSessionResults(),
+            onTap: _confirmSubmit,
           ),
         ],
       ),
@@ -2800,6 +3255,7 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
                   final skippedCount =
                       (entry['puzzles_skipped'] as int?) ?? 0;
                   final skipped = skippedCount > 0;
+                  final streak = (entry['streak'] as num?)?.toInt() ?? 0;
 
                   final Color rankColor;
                   if (rank == 1) {
@@ -2875,9 +3331,7 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
                         ),
                         Expanded(
                           child: Text(
-                            (entry['streak'] ?? 1) == 1
-                                ? '🔥1'
-                                : '🔥${entry['streak']}',
+                            streak == 1 ? '🔥1' : '🔥$streak',
                             textAlign: TextAlign.center,
                             style: AppText.sans(
                                 size: 14, color: rowColor),
@@ -2954,12 +3408,11 @@ class _TimerBadge extends StatelessWidget {
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         const Icon(Icons.schedule_rounded, size: 12, color: AppColors.amber),
         const SizedBox(width: 4),
-        SizedBox(
-          width: 42,
-          child: Text(formatTime(timeElapsed),
-              style: AppText.mono(
-                  size: 13, weight: FontWeight.w700, color: AppColors.amber)),
-        ),
+       Text(formatTime(timeElapsed),
+          softWrap: false,
+          style: AppText.mono(
+              size: 13, weight: FontWeight.w700, color: AppColors.amber)),
+
       ]),
     );
   }
@@ -2969,12 +3422,13 @@ class _TimerBadge extends StatelessWidget {
 
 class _MenuButton extends StatelessWidget {
   final String fullName, username;
-  final VoidCallback onHowTo, onSignOut;
+  final VoidCallback onHowTo, onSignOut, onStreakSaver;
   const _MenuButton(
       {required this.fullName,
         required this.username,
         required this.onHowTo,
-        required this.onSignOut});
+        required this.onSignOut,
+        required this.onStreakSaver});
 
   @override
   Widget build(BuildContext context) {
@@ -2984,6 +3438,8 @@ class _MenuButton extends StatelessWidget {
           onHowTo();
         } else if (v == 'out') {
           onSignOut();
+        } else if (v == 'streak') {
+          onStreakSaver();
         }
       },
       color: AppColors.surface,
@@ -3009,6 +3465,15 @@ class _MenuButton extends StatelessWidget {
                 width: 20, child: Text('?', style: TextStyle(fontSize: 14))),
             const SizedBox(width: 10),
             Text('How to Play',
+                style: AppText.sans(size: 13, color: AppColors.text)),
+          ]),
+        ),
+        PopupMenuItem(
+          value: 'streak',
+          child: Row(children: [
+            const SizedBox(width: 20, child: Icon(Icons.local_fire_department_rounded, size: 16)),
+            const SizedBox(width: 10),
+            Text('Streak Saver Settings',
                 style: AppText.sans(size: 13, color: AppColors.text)),
           ]),
         ),
@@ -3074,6 +3539,226 @@ class _PillButton extends StatelessWidget {
                       size: 12, weight: FontWeight.w600, color: color)),
             ]),
           ),
+        ),
+      ),
+    );
+  }
+}
+// ─── Tutorial button (game screen header) ─────────────────────────────────────
+
+class _TutorialButton extends StatelessWidget {
+  final VoidCallback onTap;
+  const _TutorialButton({required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final showLabel = MediaQuery.of(context).size.width >= 520;
+    return Tooltip(
+      message: 'Tutorial',
+      child: Material(
+        color: AppColors.primary.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(9),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: onTap,
+          child: Container(
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                  color: AppColors.primary.withValues(alpha: 0.25)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.school_outlined,
+                    size: 15, color: AppColors.primary),
+                if (showLabel) ...[
+                  const SizedBox(width: 5),
+                  Text('Tutorial',
+                      style: AppText.sans(
+                          size: 12,
+                          weight: FontWeight.w600,
+                          color: AppColors.primary)),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ─── Tutorial screen ──────────────────────────────────────────────────────────
+
+class TutorialScreen extends StatelessWidget {
+  const TutorialScreen({super.key});
+
+  static const String _sentence = 'LIFE IS A JOURNEY';
+
+  // A fixed example cipher: every letter is replaced by a different letter.
+  static const Map<String, String> _cipher = {
+    'L': 'Q', 'I': 'T', 'F': 'B', 'E': 'W', 'S': 'K', 'A': 'M',
+    'J': 'D', 'O': 'Z', 'U': 'P', 'R': 'H', 'N': 'G', 'Y': 'C',
+  };
+
+  String _scramble(String text) =>
+      text.split('').map((ch) => _cipher[ch] ?? ch).join();
+
+  Widget _label(String text) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Text(text,
+        textAlign: TextAlign.center,
+        style: AppText.sans(
+            size: 11,
+            weight: FontWeight.w700,
+            color: AppColors.muted,
+            letterSpacing: 1.2)),
+  );
+
+  Widget _sentenceBox(String text, Color color) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+    decoration: BoxDecoration(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: AppColors.border),
+    ),
+    child: Text(text,
+        textAlign: TextAlign.center,
+        style: AppText.mono(
+            size: 22,
+            weight: FontWeight.w700,
+            color: color,
+            letterSpacing: 4)),
+  );
+
+  Widget _keyChip(String from, String to) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+    decoration: BoxDecoration(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(10),
+      border: Border.all(color: AppColors.border),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(from,
+            style: AppText.mono(
+                size: 16, weight: FontWeight.w700, color: AppColors.text)),
+        Text('  →  ', style: AppText.mono(size: 14, color: AppColors.muted)),
+        Text(to,
+            style: AppText.mono(
+                size: 16,
+                weight: FontWeight.w700,
+                color: AppColors.primary)),
+      ],
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final keyLetters = <String>[];
+    for (final ch in _sentence.split('')) {
+      if (_cipher.containsKey(ch) && !keyLetters.contains(ch)) {
+        keyLetters.add(ch);
+      }
+    }
+
+    return Scaffold(
+      backgroundColor: AppColors.bg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            Container(
+              height: 54,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: const BoxDecoration(
+                color: AppColors.header,
+                border: Border(bottom: BorderSide(color: AppColors.border)),
+              ),
+              child: Row(
+                children: [
+                  const SizedBox(width: 48),
+                  Expanded(
+                    child: Text('TUTORIAL',
+                        textAlign: TextAlign.center,
+                        style: AppText.mono(
+                            size: 15,
+                            weight: FontWeight.w700,
+                            letterSpacing: 3,
+                            color: AppColors.text)),
+                  ),
+                  IconButton(
+                    tooltip: 'Back to the puzzle',
+                    icon: const Icon(Icons.close_rounded,
+                        color: AppColors.muted),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(20),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 560),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                            'Your timer is paused while you are here (for up to 5 minutes).',
+                            textAlign: TextAlign.center,
+                            style: AppText.sans(
+                                size: 12, color: AppColors.amber)),
+                        const SizedBox(height: 20),
+                        _label('THE SENTENCE'),
+                        _sentenceBox(_sentence, AppColors.text),
+                        const SizedBox(height: 22),
+                        _label('THE SCRAMBLED SENTENCE'),
+                        _sentenceBox(_scramble(_sentence), AppColors.primary),
+                        const SizedBox(height: 22),
+                        _label('WHICH LETTER BECAME WHICH'),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            for (final ch in keyLetters)
+                              _keyChip(ch, _cipher[ch]!),
+                          ],
+                        ),
+                        const SizedBox(height: 22),
+                        Text(
+                            'Every letter is always replaced by the same other letter. Here, I becomes T in both LIFE and IS, and E becomes W in both LIFE and JOURNEY. In the real puzzle, you work backwards from the scrambled letters to find the original sentence.',
+                            textAlign: TextAlign.center,
+                            style: AppText.sans(
+                                size: 12, color: AppColors.muted)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: SizedBox(
+                    width: double.infinity,
+                    height: 50,
+                    child: ElevatedButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('Return to the puzzle'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
