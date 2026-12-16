@@ -27,7 +27,7 @@ flutter:
   uses-material-design: true
 
   assets:
-    - assets/icon/app_icon.png
+    - assets/icons/
 
 flutter_launcher_icons:
   image_path: "assets/icon/app_icon.png"
