@@ -568,9 +568,20 @@ class AppText {
 }
 
 String formatTime(int seconds) {
-  final m = (seconds ~/ 60).toString().padLeft(2, '0');
+  if (seconds < 0) seconds = 0;
+  final h = seconds ~/ 3600;
+  final m = ((seconds % 3600) ~/ 60).toString().padLeft(2, '0');
   final s = (seconds % 60).toString().padLeft(2, '0');
-  return '$m:$s';
+  return h > 0 ? '$h:$m:$s' : '$m:$s';
+}
+
+/// Supabase `timestamp` columns come back without a timezone suffix, and
+/// DateTime.parse would treat those as local time. Treat them as UTC instead.
+DateTime _parseDbTimestampUtc(dynamic value) {
+  var text = value.toString().trim();
+  final hasZone = RegExp(r'(Z|[+-]\d{2}(:?\d{2})?)$').hasMatch(text);
+  if (!hasZone) text = '${text.replaceFirst(' ', 'T')}Z';
+  return DateTime.parse(text).toUtc();
 }
 
 String _todayLabel() {
@@ -643,9 +654,10 @@ Future<void> _claimDailyPuzzle(String userId) async {
   try {
     await supabase.rpc('expire_stale_sessions', params: {'p_user_id': id});
   } catch (e) {
-    debugPrint('Could not close old sessions: $e');
+    debugPrint(
+        'expire_stale_sessions failed (does the SQL function exist in Supabase?): $e');
   }
-    
+
   final result = await supabase.rpc(
     'claim_daily_puzzle',
     params: {
@@ -1106,25 +1118,27 @@ class _LoginScreenState extends State<LoginScreen> {
     return Column(
       children: [
         Container(
-          width: 56,
-          height: 56,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [Color(0xFF162036), Color(0xFF0D1526)],
-            ),
-            border:
-            Border.all(color: AppColors.primary.withValues(alpha: 0.22)),
+            borderRadius: BorderRadius.circular(20),
             boxShadow: [
               BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.08),
+                  color: AppColors.primary.withValues(alpha: 0.18),
                   blurRadius: 40)
             ],
           ),
-          child: const Icon(Icons.grid_view_rounded,
-              color: AppColors.primary, size: 26),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: Image.asset(
+              'assets/icon/app_icon.png',
+              width: 84,
+              height: 84,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => const Icon(
+                  Icons.grid_view_rounded,
+                  color: AppColors.primary,
+                  size: 40),
+            ),
+          ),
         ),
         const SizedBox(height: 14),
         Text(
@@ -1438,7 +1452,16 @@ class _GameScreenState extends State<GameScreen> {
       if (_sessionId == null) {
         throw StateError('Supabase returned an invalid session id.');
       }
-      _sessionStartedAt = DateTime.parse(row['started_at'].toString()).toUtc();
+      _sessionStartedAt = _parseDbTimestampUtc(row['started_at']);
+
+      if (_utcDateKey(_sessionStartedAt!) !=
+          _utcDateKey(DateTime.now().toUtc())) {
+        debugPrint(
+          'WARNING: the active session $_sessionId started at '
+              '$_sessionStartedAt, which is before today. The old session was '
+              'not closed, so the timer will be wrong.',
+        );
+      }
 
       final rawState = row['puzzle_state'];
       final state = rawState is Map
@@ -3430,11 +3453,16 @@ class _TimerBadge extends StatelessWidget {
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         const Icon(Icons.schedule_rounded, size: 12, color: AppColors.amber),
         const SizedBox(width: 4),
-        SizedBox(
-          width: 42,
-          child: Text(formatTime(timeElapsed),
-              style: AppText.mono(
-                  size: 13, weight: FontWeight.w700, color: AppColors.amber)),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 42),
+          child: Text(
+            formatTime(timeElapsed),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.clip,
+            style: AppText.mono(
+                size: 13, weight: FontWeight.w700, color: AppColors.amber),
+          ),
         ),
       ]),
     );
