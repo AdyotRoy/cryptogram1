@@ -1129,7 +1129,7 @@ class _LoginScreenState extends State<LoginScreen> {
           child: ClipRRect(
             borderRadius: BorderRadius.circular(20),
             child: Image.asset(
-              'assets/icon/app_icon.png',
+              'assets/icons/app_icon.png',
               width: 84,
               height: 84,
               fit: BoxFit.cover,
